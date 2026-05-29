@@ -8631,7 +8631,14 @@ class GatewayRunner:
         
         # One-time prompt if no home channel is set for this platform
         # Skip for webhooks - they deliver directly to configured targets (github_comment, etc.)
-        if not history and source.platform and source.platform != Platform.LOCAL and source.platform != Platform.WEBHOOK:
+        # Skip LINE as well: LINE bots should reply in-place only; group chats must not
+        # receive Hermes setup/onboarding messages such as /sethome.
+        if (
+            not history
+            and source.platform
+            and source.platform not in {Platform.LOCAL, Platform.WEBHOOK}
+            and getattr(source.platform, "value", "") != "line"
+        ):
             platform_name = source.platform.value
             env_key = _home_target_env_var(platform_name)
             if not os.getenv(env_key):
@@ -14479,6 +14486,7 @@ class GatewayRunner:
             user_id=str(context.source.user_id) if context.source.user_id else "",
             user_name=str(context.source.user_name) if context.source.user_name else "",
             session_key=context.session_key,
+            project_root=context.source.project_root or "",
             message_id=str(context.source.message_id) if context.source.message_id else "",
         )
 

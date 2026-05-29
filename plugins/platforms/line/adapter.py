@@ -70,14 +70,20 @@ import logging
 import mimetypes
 import os
 import re
+import shutil
 import secrets
+import subprocess
+import sys
 import tempfile
 import time
 import uuid
+import yaml
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple
 from urllib.parse import quote as _urlquote
+from zoneinfo import ZoneInfo
 
 logger = logging.getLogger(__name__)
 
@@ -134,9 +140,39 @@ MEDIA_TOKEN_TTL_SECONDS = 1800  # 30 minutes; LINE caches the URL aggressively
 LINE_IMAGE_MAX_BYTES = 10 * 1024 * 1024  # 10 MB per LINE docs
 LINE_AV_MAX_BYTES = 200 * 1024 * 1024  # 200 MB for voice/video
 
-# A 1×1 transparent PNG used as fallback video preview thumbnail when no
-# explicit preview is supplied — LINE requires ``previewImageUrl`` for
-# video messages. Sourced from the Python stdlib (no Pillow dependency).
+_EMPTY_PNG = (
+    b"\x89PNG\r\n\x1a\n"
+    b"\x00\x00\x00\rIHDR"
+    b"\x00\x00\x00\x01"
+    b"\x00\x00\x00\x01"
+    b"\x08\x06\x00\x00\x00"
+    b"\x1f\x15\xc4\x89"
+    b"\x00\x00\x00\x0cIDATx\x9cc`\x00\x00\x00\x02\x00\x01"
+    b"\xe2!\xbc3"
+    b"\x00\x00\x00\x00IEND\xaeB`\x82"
+)
+
+
+def _expand_path(value: str | Path | None, *, base: Path | None = None) -> Optional[Path]:
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    p = Path(text).expanduser()
+    if not p.is_absolute() and base is not None:
+        p = base / p
+    return p.resolve()
+
+
+@dataclass(frozen=True)
+class _GroupRoute:
+    chat_id: str
+    project_root: Path
+    upload_dir: Path
+    label: str = ""
+
+
 _FALLBACK_PNG_PREVIEW = bytes.fromhex(
     "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4"
     "890000000d49444154789c63000100000005000100377a7ff20000000049454e"
@@ -424,6 +460,33 @@ def _allowed_for_source(
     return False
 
 
+def _group_text_is_allowed(
+    text: str,
+    *,
+    mention_only: bool,
+    keywords: Set[str],
+) -> bool:
+    """Return whether a LINE group/room text should reach the LLM.
+
+    When mention_only is enabled, we *only* allow explicitly configured wake
+    phrases that appear at the start of the message. A bare '@' is not enough.
+    This prevents arbitrary mentions (e.g. @all / @123) from waking the bot.
+    """
+    if not mention_only:
+        return True
+    normalized = re.sub(r"\s+", "", (text or "")).casefold()
+    if not normalized:
+        return False
+    normalized_keywords = {
+        re.sub(r"\s+", "", keyword).casefold()
+        for keyword in keywords
+        if keyword and re.sub(r"\s+", "", keyword)
+    }
+    if not normalized_keywords:
+        return False
+    return any(normalized.startswith(keyword) for keyword in normalized_keywords)
+
+
 # ---------------------------------------------------------------------------
 # LINE Reply / Push HTTP client
 # ---------------------------------------------------------------------------
@@ -607,14 +670,18 @@ def _is_system_bypass(content: str) -> bool:
 def _csv_set(value: str) -> Set[str]:
     if not value:
         return set()
-    return {x.strip() for x in value.split(",") if x.strip()}
+    return {
+        x.strip().strip("\"'")
+        for x in value.split(",")
+        if x.strip().strip("\"'")
+    }
 
 
 def _truthy_env(name: str, default: bool = False) -> bool:
     v = os.getenv(name)
     if v is None:
         return default
-    return v.strip().lower() in {"1", "true", "yes", "on"}
+    return v.strip().strip("\"'").lower() in {"1", "true", "yes", "on"}
 
 
 # ---------------------------------------------------------------------------
@@ -661,7 +728,24 @@ class LineAdapter(BasePlatformAdapter):
             or ""
         ).rstrip("/")
 
-        # Three-allowlist gating
+        self._default_project_root = _expand_path(
+            os.getenv("TERMINAL_CWD")
+            or extra.get("project_root")
+            or os.getcwd(),
+        ) or Path(os.getcwd()).resolve()
+        self.group_routing_file = _expand_path(
+            os.getenv("LINE_GROUP_ROUTING_FILE")
+            or extra.get("group_routing_file")
+            or extra.get("group_profiles_file")
+            or (self._default_project_root / "groups.yaml"),
+        )
+        self._group_routes = self._load_group_routes(self.group_routing_file)
+        self._default_group_route = self._build_group_route("__default__", self._default_project_root, label="")
+        self._group_upload_dirs = {
+            route.upload_dir
+            for route in [*self._group_routes.values(), self._default_group_route]
+            if getattr(route, "upload_dir", None)
+        }
         self.allow_all = _truthy_env(
             "LINE_ALLOW_ALL_USERS", bool(extra.get("allow_all_users", False))
         )
@@ -674,6 +758,16 @@ class LineAdapter(BasePlatformAdapter):
         self.allowed_rooms = _csv_set(
             os.getenv("LINE_ALLOWED_ROOMS", "")
         ) | set(extra.get("allowed_rooms", []))
+
+        self.group_mention_only = _truthy_env(
+            "LINE_GROUP_MENTION_ONLY", bool(extra.get("group_mention_only", False))
+        )
+        self.group_mention_keywords = _csv_set(
+            os.getenv("LINE_GROUP_MENTION_KEYWORDS", "")
+        ) | set(extra.get("group_mention_keywords", []))
+        self.group_order_capture_trigger = _truthy_env(
+            "LINE_GROUP_ORDER_CAPTURE_TRIGGER", bool(extra.get("group_order_capture_trigger", False))
+        )
 
         # Slow-LLM postback button threshold
         try:
@@ -711,6 +805,11 @@ class LineAdapter(BasePlatformAdapter):
         self._cache = RequestCache()
         self._dedup = _MessageDeduplicator()
         self._bot_user_id: Optional[str] = None
+        self._pending_menu_images: Dict[str, List[str]] = {}
+        self._pending_shop_choices: Dict[str, List[Dict[str, str]]] = {}
+        self._active_order_menu_paths: Dict[str, Path] = {}
+        self._group_order_capture_active: Set[str] = set()
+        self._group_order_capture_lines: Dict[str, List[str]] = {}
         self._lock_key: Optional[str] = None
 
         # Media state
@@ -722,8 +821,157 @@ class LineAdapter(BasePlatformAdapter):
         # button per chat at a time. Postback cache request_id keyed by chat_id.
         self._pending_buttons: Dict[str, str] = {}
 
-    # ------------------------------------------------------------------
-    # Connection lifecycle
+    def _build_group_route(
+        self,
+        chat_id: str,
+        project_root: Path,
+        *,
+        label: str = "",
+        upload_dir: Optional[Path] = None,
+    ) -> _GroupRoute:
+        project_root = project_root.resolve()
+        resolved_upload_dir = (upload_dir or (project_root / "0.上傳檔案")).resolve()
+        return _GroupRoute(
+            chat_id=chat_id,
+            project_root=project_root,
+            upload_dir=resolved_upload_dir,
+            label=label or "",
+        )
+
+    def _load_group_routes(self, routing_file: Optional[Path]) -> Dict[str, _GroupRoute]:
+        routes: Dict[str, _GroupRoute] = {}
+        if not routing_file or not routing_file.exists():
+            return routes
+        try:
+            raw = yaml.safe_load(routing_file.read_text(encoding="utf-8")) or {}
+        except Exception as exc:
+            logger.warning("LINE: failed to load group routing file %s: %s", routing_file, exc)
+            return routes
+
+        if not isinstance(raw, dict):
+            raw = {}
+
+        modules: Dict[str, Dict[str, Any]] = {}
+        modules_block = raw.get("modules")
+        if isinstance(modules_block, dict):
+            for module_name, spec in modules_block.items():
+                if not isinstance(spec, dict):
+                    continue
+                module_project_root = _expand_path(spec.get("project_root"))
+                if not module_project_root:
+                    continue
+                modules[str(module_name)] = {
+                    "project_root": module_project_root,
+                    "label": str(spec.get("label") or ""),
+                    "upload_dir": _expand_path(spec.get("upload_dir")),
+                }
+
+        def _resolve_module_defaults(module_name: str) -> Dict[str, Any]:
+            return modules.get(module_name, {})
+
+        default_block = raw.get("default")
+        default_project_root = None
+        default_label = ""
+        default_upload_dir = None
+        default_module = ""
+        if isinstance(default_block, dict):
+            default_module = str(default_block.get("module") or default_block.get("template") or "")
+            module_defaults = _resolve_module_defaults(default_module)
+            default_project_root = (
+                _expand_path(default_block.get("project_root"))
+                or module_defaults.get("project_root")
+                or self._default_project_root
+            )
+            default_label = str(default_block.get("label") or module_defaults.get("label") or "")
+            default_upload_dir = _expand_path(default_block.get("upload_dir")) or module_defaults.get("upload_dir")
+        else:
+            default_project_root = self._default_project_root
+        if default_project_root:
+            routes["__default__"] = self._build_group_route(
+                "__default__",
+                default_project_root,
+                label=default_label,
+                upload_dir=default_upload_dir,
+            )
+
+        groups_block = raw.get("groups") if isinstance(raw, dict) else raw
+        if isinstance(groups_block, dict):
+            for chat_id, spec in groups_block.items():
+                if not isinstance(spec, dict):
+                    continue
+                module_name = str(spec.get("module") or spec.get("template") or default_module or "")
+                module_defaults = _resolve_module_defaults(module_name)
+                project_root = _expand_path(spec.get("project_root")) or module_defaults.get("project_root")
+                if not project_root:
+                    continue
+                upload_dir = _expand_path(spec.get("upload_dir")) or module_defaults.get("upload_dir")
+                label = str(spec.get("label") or module_defaults.get("label") or "")
+                routes[str(chat_id)] = self._build_group_route(
+                    str(chat_id),
+                    project_root,
+                    label=label,
+                    upload_dir=upload_dir,
+                )
+        return routes
+
+    def _resolve_group_route(self, chat_id: str, chat_type: str) -> Optional[_GroupRoute]:
+        if chat_type not in {"group", "room"}:
+            return None
+        return self._group_routes.get(chat_id) or self._group_routes.get("__default__") or self._default_group_route
+
+    def _load_group_channel_prompt(
+        self,
+        route: Optional[_GroupRoute],
+        *,
+        members_hint: str = "",
+    ) -> Optional[str]:
+        if not route:
+            return None
+
+        prompt_paths = [
+            route.project_root / "4.後台設定" / "channel_prompt.md",
+            route.project_root / "4.後台設定" / "channel_prompt.txt",
+            route.project_root / "4.後台設定" / "finalize_prompt.md",
+            route.project_root / "4.後台設定" / "finalize_prompt.txt",
+        ]
+
+        for prompt_path in prompt_paths:
+            if not prompt_path.exists():
+                continue
+            try:
+                prompt_text = prompt_path.read_text(encoding="utf-8-sig").strip()
+            except Exception as exc:
+                logger.warning("LINE: failed to read channel prompt %s: %s", prompt_path, exc)
+                continue
+            if not prompt_text:
+                continue
+            if "{{members_hint}}" in prompt_text:
+                prompt_text = prompt_text.replace("{{members_hint}}", members_hint or "")
+            return prompt_text
+
+        return None
+
+    def _build_default_group_channel_prompt(self, members_hint: str = "") -> str:
+        members_block = f"{members_hint}\n" if members_hint else ""
+        return (
+            "你現在在處理便當群組結單，請同時參考收單視窗原文與目前選定菜單。\n"
+            "每筆訊息前綴 [userId] 是發言者的 LINE user ID。\n"
+            + members_block
+            + "姓名判讀規則：\n"
+            + "1. 訊息本身有寫名字，以名字為主。\n"
+            + "2. 只有品項沒有名字，查上方成員對照表，用 userId 找到對應姓名。\n"
+            + "3. 對照表查無此人，用 userId 暫代，並在總計後面提示「⚠️ [userId] 尚未建檔，請輸入『新進人員:你的名字』完成建檔」。\n"
+            + "若菜單內容可對應品項，必須先依菜單補齊單價、小計與總金額。\n"
+            + "禁止創作、禁止接龍、禁止改寫成故事。\n"
+            + "固定輸出三段：點餐明細 / 品項明細 / 總計。\n"
+            + "只有菜單真的找不到該品項時，才標註未提供單價。\n"
+            + "輸出結尾固定加上：\n"
+            + "以上是本次點餐明細，請確認是否正確。\n"
+            + "輸入「確認結單」、「確認」或「正確」→ 系統自動寫入每日紀錄及 Excel\n"
+            + "輸入「重新結單」→ 重新整理\n"
+            + "輸入「重來」→ 清除本次點餐，重新選店"
+        )
+
     # ------------------------------------------------------------------
 
     async def connect(self) -> bool:
@@ -923,6 +1171,7 @@ class LineAdapter(BasePlatformAdapter):
         source = event.get("source") or {}
         chat_id, chat_type = _resolve_chat(source)
         user_id = source.get("userId", "") or chat_id
+        route = self._resolve_group_route(chat_id, chat_type)
 
         # Stash the reply token for outbound use.
         if chat_id and reply_token:
@@ -940,11 +1189,25 @@ class LineAdapter(BasePlatformAdapter):
         if msg_type == "text":
             text = msg.get("text", "") or ""
         elif msg_type in {"image", "audio", "video", "file"}:
-            local_path = await self._download_media(message_id, msg_type)
+            local_path = await self._download_media(message_id, msg_type, save_dir=route.upload_dir if route else None)
             if local_path:
                 media_urls.append(local_path)
                 media_types.append(msg_type)
+                if msg_type == "image" and chat_type in {"group", "room"}:
+                    self._pending_menu_images[chat_id] = [local_path]
             text = f"[{msg_type}]"
+
+            # Group uploads: save quietly and acknowledge without routing the
+            # media into the LLM. This keeps uploads deterministic and matches
+            # the project rule that group media first lands in 0.上傳檔案.
+            if chat_type in {"group", "room"} and route and self._client and reply_token:
+                ack = "有收到檔案。\n\n要我直接幫你：\n整理成可點菜單嗎？"
+                try:
+                    await self._client.reply(reply_token, [_text_message(ack)])
+                    self._reply_tokens.pop(chat_id, None)
+                except Exception as exc:
+                    logger.warning("LINE: upload acknowledgement reply failed: %s", exc)
+                return
         elif msg_type == "sticker":
             keywords = msg.get("keywords") or []
             text = f"[sticker: {', '.join(keywords)}]" if keywords else "[sticker]"
@@ -955,9 +1218,182 @@ class LineAdapter(BasePlatformAdapter):
         else:
             text = f"[unsupported message type: {msg_type}]"
 
+        if chat_type in {"group", "room"} and msg_type == "text" and self._is_menu_conversion_request(text):
+            pending_images = [p for p in self._pending_menu_images.get(chat_id, []) if Path(p).exists()]
+            if not pending_images:
+                search_dirs = []
+                if route:
+                    search_dirs.append(route.upload_dir)
+                for upload_dir in [p for p in search_dirs if p and p.exists()]:
+                    candidates = [
+                        p for p in upload_dir.iterdir()
+                        if p.is_file() and p.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp"}
+                    ]
+                    if candidates:
+                        pending_images = [str(max(candidates, key=lambda p: p.stat().st_mtime))]
+                        break
+            if not pending_images:
+                if self._client and reply_token:
+                    try:
+                        await self._client.reply(
+                            reply_token,
+                            [_text_message("請先上傳菜單圖片，我才能幫你轉成菜單。")],
+                        )
+                        self._reply_tokens.pop(chat_id, None)
+                    except Exception as exc:
+                        logger.warning("LINE: menu conversion missing-image reply failed: %s", exc)
+                return
+
+            target_image = pending_images[-1]
+            self._pending_menu_images.pop(chat_id, None)
+            text = (
+                "請根據附上的菜單圖片，完成本群組專案的菜單建檔：\n"
+                "1. 辨識店名。\n"
+                "2. 在 1.菜單/店名/ 建立資料夾。\n"
+                "3. 將原圖複製為 1.菜單/店名/店名.jpg（圖片直接放店家資料夾，不另建原圖資料夾）。\n"
+                "4. 建立 1.菜單/店名/店名菜單.md，格式包含：店名、電話、地址、菜單，並標註原圖：店名.jpg。\n"
+                "5. 更新 1.菜單/菜單總覽.md。\n"
+                "請直接做檔案產出，不要只做分析；完成後再簡短回覆結果。"
+            )
+            media_urls = [target_image]
+            media_types = ["image"]
+
+        is_order_start = False
+        is_order_end = False
+        capture_active = False
+
+        if chat_type in {"group", "room"} and msg_type == "text":
+            normalized_text = re.sub(r"\s+", "", text)
+            is_order_start = self._is_group_order_start_text(normalized_text)
+            is_order_end = normalized_text.startswith("結單")
+            is_order_finalize = normalized_text in {"確認結單", "確認", "正確"}
+            capture_active = chat_id in self._group_order_capture_active
+
+            if route:
+                menu_overview = route.project_root / "1.菜單" / "菜單總覽.md"
+                menu_entries = self._load_menu_overview_entries(menu_overview) if menu_overview.exists() else []
+                has_order_hint = is_order_start
+                selection = self._resolve_menu_selection(
+                    text,
+                    menu_entries,
+                    allow_numeric=has_order_hint or chat_id in self._pending_shop_choices,
+                )
+                if selection and (has_order_hint or chat_id in self._pending_shop_choices):
+                    menu_rel_path = selection.get("menu_rel_path", "")
+                    menu_path = (menu_overview.parent / menu_rel_path).resolve() if menu_rel_path else None
+                    response_text = None
+                    if menu_path:
+                        self._active_order_menu_paths[chat_id] = menu_path
+                        response_text = self._render_shop_menu_reply(menu_path, selection.get("shop_name", ""))
+                    if response_text:
+                        self._pending_shop_choices.pop(chat_id, None)
+                        if self.group_order_capture_trigger:
+                            self._group_order_capture_active.add(chat_id)
+                            self._group_order_capture_lines.setdefault(chat_id, [])
+                        if self._client and reply_token:
+                            try:
+                                chunks = split_for_line(strip_markdown_preserving_urls(response_text))
+                                messages = [_text_message(chunk) for chunk in chunks][:LINE_MAX_MESSAGES_PER_CALL]
+                                await self._client.reply(reply_token, messages)
+                                self._reply_tokens.pop(chat_id, None)
+                            except Exception as exc:
+                                logger.warning("LINE: shop-selection reply failed: %s", exc)
+                        return
+            if is_order_start:
+                self._reset_group_order_state(chat_id)
+                response_text, menu_entries = self._build_group_order_shop_list_reply(route)
+                if response_text and not response_text.startswith("我找不到 `1.菜單/菜單總覽.md`"):
+                    self._pending_shop_choices[chat_id] = menu_entries
+                    if self.group_order_capture_trigger:
+                        self._group_order_capture_active.add(chat_id)
+                        self._group_order_capture_lines.setdefault(chat_id, [])
+                if self._client and reply_token:
+                    try:
+                        await self._client.reply(reply_token, [_text_message(response_text)])
+                        self._reply_tokens.pop(chat_id, None)
+                    except Exception as exc:
+                        logger.warning("LINE: start-order reply failed: %s", exc)
+                return
+
+            if is_order_finalize and capture_active:
+                success, final_message = await self._finalize_group_order_record(route, chat_id, text)
+                if self._client:
+                    outgoing = final_message if success else f"結單寫入失敗：{final_message}"
+                    try:
+                        if reply_token:
+                            await self._client.reply(reply_token, [_text_message(outgoing)])
+                            self._reply_tokens.pop(chat_id, None)
+                        else:
+                            await self._client.push(chat_id, [_text_message(outgoing)])
+                    except Exception as exc:
+                        logger.warning("LINE: finalize order reply failed: %s", exc)
+                return
+
+            if normalized_text == "重來":
+                if route:
+                    now = datetime.now(ZoneInfo("Asia/Taipei"))
+                    month_dir = Path(route.project_root) / "2.每日點餐" / now.strftime("%Y-%m")
+                    month_dir.mkdir(parents=True, exist_ok=True)
+                    daily_md_path = month_dir / f"{now.strftime('%Y-%m-%d')}.md"
+                    daily_md_path.write_text("", encoding="utf-8")
+                self._reset_group_order_state(chat_id)
+                response_text, menu_entries = self._build_group_order_shop_list_reply(route)
+                if response_text and not response_text.startswith("我找不到 `1.菜單/菜單總覽.md`"):
+                    self._pending_shop_choices[chat_id] = menu_entries
+                    if self.group_order_capture_trigger:
+                        self._group_order_capture_active.add(chat_id)
+                        self._group_order_capture_lines.setdefault(chat_id, [])
+                if self._client and reply_token:
+                    try:
+                        await self._client.reply(reply_token, [_text_message(response_text)])
+                        self._reply_tokens.pop(chat_id, None)
+                    except Exception as exc:
+                        logger.warning("LINE: restart-order reply failed: %s", exc)
+                return
+
+            if capture_active and not is_order_end:
+                if text:
+                    self._append_group_order_capture_line(chat_id, user_id, text)
+                    logger.debug("LINE: buffered order transcript line (chat=%s text=%r)", chat_id, text[:80])
+                return
+
         # Best-effort typing indicator (DM only).
         if chat_type == "dm" and self._client:
             asyncio.create_task(self._client.loading(chat_id))
+
+        if chat_type in {"group", "room"} and msg_type == "text":
+            if is_order_end and not capture_active:
+                logger.debug(
+                    "LINE: ignoring 結單 without active capture (chat=%s text=%r)",
+                    chat_id,
+                    text[:80],
+                )
+                if self._client and reply_token:
+                    try:
+                        await self._client.reply(
+                            reply_token,
+                            [_text_message("目前還沒有開始收單，請先輸入「點餐，重新開始」或「開始點餐」。")],
+                        )
+                        self._reply_tokens.pop(chat_id, None)
+                    except Exception as exc:
+                        logger.warning("LINE: order-end guard reply failed: %s", exc)
+                return
+            if not (
+                capture_active
+                or is_order_start
+                or is_order_end
+                or _group_text_is_allowed(
+                    text,
+                    mention_only=self.group_mention_only,
+                    keywords=self.group_mention_keywords,
+                )
+            ):
+                logger.debug(
+                    "LINE: skipping group text without wake keyword/mention (chat=%s text=%r)",
+                    chat_id,
+                    text[:80],
+                )
+                return
 
         source_obj = self.build_source(
             chat_id=chat_id,
@@ -965,19 +1401,66 @@ class LineAdapter(BasePlatformAdapter):
             user_id=user_id,
             user_name=user_id,
             chat_name=chat_id,
+            project_root=str(route.project_root) if route else None,
         )
+
+        channel_context = None
+        channel_prompt = None
+        if chat_type in {"group", "room"} and msg_type == "text" and is_order_end and capture_active:
+            channel_context = self._build_group_order_capture_context(chat_id)
+            menu_path = self._active_order_menu_paths.get(chat_id)
+            if not (menu_path and menu_path.exists()) and route:
+                menu_path = self._infer_order_menu_path(route, chat_id, text)
+                if menu_path:
+                    self._active_order_menu_paths[chat_id] = menu_path
+            if menu_path and menu_path.exists():
+                try:
+                    menu_content = menu_path.read_text(encoding="utf-8").strip()
+                except Exception as exc:
+                    logger.warning("LINE: failed to read active menu %s: %s", menu_path, exc)
+                    menu_content = ""
+                if menu_content:
+                    channel_context += f"\n\n【目前選定菜單】\n{menu_content}"
+            # 讀取 members.yaml 做 userId → 姓名對應
+            members_map: dict[str, str] = {}
+            try:
+                import yaml as _yaml
+                from pathlib import Path as _Path
+                _members_path = _Path(str(route.project_root)) / "4.後台設定" / "members.yaml" if route else None
+                if _members_path and _members_path.exists():
+                    _members_data = _yaml.safe_load(_members_path.read_text(encoding="utf-8")) or {}
+                    for _m in _members_data.get("members", []):
+                        if _m.get("line_id") and _m.get("name"):
+                            members_map[_m["line_id"]] = _m["name"]
+            except Exception:
+                pass
+            members_hint = (
+                "【成員對照表】\n" + "\n".join(f"{k} → {v}" for k, v in members_map.items())
+                if members_map else ""
+            )
+            channel_prompt = self._load_group_channel_prompt(route, members_hint=members_hint)
+            if not channel_prompt:
+                channel_prompt = self._build_default_group_channel_prompt(members_hint=members_hint)
 
         event_obj = MessageEvent(
             text=text,
-            message_type=MessageType.TEXT if msg_type == "text" else MessageType.IMAGE,
+            message_type=MessageType.TEXT if msg_type == "text" else MessageType.PHOTO,
             source=source_obj,
             raw_message=event,
             message_id=message_id,
             media_urls=media_urls,
             media_types=media_types,
+            channel_context=channel_context,
+            channel_prompt=channel_prompt,
         )
 
-        await self.handle_message(event_obj)
+        try:
+            await self.handle_message(event_obj)
+        finally:
+            if chat_type in {"group", "room"} and msg_type == "text" and is_order_end:
+                self._group_order_capture_active.discard(chat_id)
+                self._group_order_capture_lines.pop(chat_id, None)
+                self._active_order_menu_paths.pop(chat_id, None)
 
     async def _handle_postback_event(self, event: Dict[str, Any]) -> None:
         """User tapped the slow-LLM postback button — deliver cached payload."""
@@ -1038,7 +1521,7 @@ class LineAdapter(BasePlatformAdapter):
             except Exception:
                 pass
 
-    async def _download_media(self, message_id: str, msg_type: str) -> Optional[str]:
+    async def _download_media(self, message_id: str, msg_type: str, save_dir: Optional[Path] = None) -> Optional[str]:
         if not self._client or not message_id:
             return None
         try:
@@ -1053,10 +1536,475 @@ class LineAdapter(BasePlatformAdapter):
             "file": ".bin",
         }.get(msg_type, ".bin")
         try:
-            return cache_image_from_bytes(data, ext=ext)
+            cached_path = cache_image_from_bytes(data, ext=ext)
         except Exception as exc:
             logger.warning("LINE: failed to cache %s payload: %s", msg_type, exc)
             return None
+
+        save_dir = save_dir or None
+        if not save_dir:
+            return cached_path
+
+        try:
+            save_dir.mkdir(parents=True, exist_ok=True)
+            saved_path = save_dir / Path(cached_path).name
+            shutil.copy2(cached_path, saved_path)
+            logger.info("LINE: cached inbound %s to %s", msg_type, saved_path)
+            return str(saved_path)
+        except Exception as exc:
+            logger.warning("LINE: failed to copy %s payload to %s: %s", msg_type, save_dir, exc)
+            return cached_path
+
+    def _load_menu_overview_entries(self, menu_overview: Path) -> List[Dict[str, str]]:
+        entries: List[Dict[str, str]] = []
+        current: Optional[Dict[str, str]] = None
+        try:
+            for raw_line in menu_overview.read_text(encoding="utf-8").splitlines():
+                line = raw_line.strip()
+                if not line:
+                    continue
+                if line.startswith("- 店名："):
+                    if current:
+                        entries.append(current)
+                    current = {"shop_name": line.split("：", 1)[1].strip()}
+                    continue
+                if not current:
+                    continue
+                if line.startswith("- 菜單檔案："):
+                    current["menu_rel_path"] = line.split("：", 1)[1].strip()
+                elif line.startswith("- 備註："):
+                    current["remark"] = line.split("：", 1)[1].strip()
+            if current:
+                entries.append(current)
+        except Exception as exc:
+            logger.warning("LINE: failed to parse menu overview %s: %s", menu_overview, exc)
+        return entries
+
+    def _resolve_menu_selection(
+        self,
+        text: str,
+        menu_entries: List[Dict[str, str]],
+        *,
+        allow_numeric: bool = False,
+    ) -> Optional[Dict[str, str]]:
+        if not menu_entries:
+            return None
+
+        normalized = re.sub(r"[\s,，。．.!！?？@#]+", "", text or "")
+        if not normalized:
+            return None
+
+        for prefix in ("點餐AI", "開始點餐", "點餐開始", "點餐"):
+            if normalized.startswith(prefix):
+                normalized = normalized[len(prefix):]
+        if normalized.startswith("回"):
+            normalized = normalized[1:]
+
+        if not normalized:
+            return None
+
+        if allow_numeric and normalized.isdigit():
+            idx = int(normalized) - 1
+            if 0 <= idx < len(menu_entries):
+                return menu_entries[idx]
+
+        exact_matches: List[Dict[str, str]] = []
+        partial_matches: List[Dict[str, str]] = []
+        for entry in menu_entries:
+            shop_name = entry.get("shop_name", "")
+            menu_rel_path = entry.get("menu_rel_path", "")
+            folder_name = Path(menu_rel_path).parts[0] if menu_rel_path else ""
+            aliases = [shop_name, folder_name]
+            if normalized in aliases:
+                exact_matches.append(entry)
+                continue
+            if any(alias and (normalized in alias or alias in normalized) for alias in aliases):
+                partial_matches.append(entry)
+
+        if len(exact_matches) == 1:
+            return exact_matches[0]
+        if len(exact_matches) > 1:
+            return exact_matches[0]
+        if len(partial_matches) == 1:
+            return partial_matches[0]
+        if len(partial_matches) > 1:
+            # 若多個候選都命中，優先選最短名稱的那個，避免亂猜太遠的店。
+            return sorted(partial_matches, key=lambda entry: len(entry.get("shop_name", "")) or 9999)[0]
+        return None
+
+    def _render_shop_menu_reply(self, menu_path: Path, shop_name: str) -> Optional[str]:
+        if not menu_path.exists():
+            return None
+        try:
+            content = menu_path.read_text(encoding="utf-8").strip()
+        except Exception as exc:
+            logger.warning("LINE: failed to read menu file %s: %s", menu_path, exc)
+            return None
+        if not content:
+            return None
+        if not content.startswith(f"# {shop_name}"):
+            return f"{shop_name}\n\n{content}"
+        return content
+
+    def _build_group_order_shop_list_reply(
+        self,
+        route: Any,
+    ) -> tuple[str, List[Dict[str, str]]]:
+        shop_names: List[str] = []
+        menu_entries: List[Dict[str, str]] = []
+        if route:
+            menu_overview = route.project_root / "1.菜單" / "菜單總覽.md"
+            if menu_overview.exists():
+                menu_entries = self._load_menu_overview_entries(menu_overview)
+                shop_names = [entry.get("shop_name", "") for entry in menu_entries if entry.get("shop_name")]
+        if not shop_names:
+            return ("我找不到 `1.菜單/菜單總覽.md` 的店名清單，請先確認檔案存在且格式正確。", [])
+
+        numbered = "\n".join(f"{idx}. {name}" for idx, name in enumerate(shop_names, start=1))
+        footer = (
+            "請大家接龍點餐 🍱\n"
+            "・只打品項，數量默認 1，例：排骨飯\n"
+            "・多品項用 + 連接，例：雞腿飯+牛肉湯\n"
+            "・都打完後，輸入「結單」自動統計"
+        )
+        response_text = f"今天要吃哪一間？\n\n{numbered}\n\n{footer}"
+        return response_text, menu_entries
+
+    def _reset_group_order_state(self, chat_id: str) -> None:
+        self._group_order_capture_active.discard(chat_id)
+        self._group_order_capture_lines.pop(chat_id, None)
+        self._pending_shop_choices.pop(chat_id, None)
+        self._active_order_menu_paths.pop(chat_id, None)
+
+    def _is_group_order_start_text(self, normalized_text: str) -> bool:
+        if not normalized_text:
+            return False
+        if normalized_text.startswith(("開始點餐", "點餐開始")):
+            return True
+        return bool(re.match(r"^點餐[，,。．.!！?？].+", normalized_text))
+
+    def _append_group_order_capture_line(self, chat_id: str, user_id: str, text: str) -> None:
+        if not chat_id or not text:
+            return
+        line = f"[{user_id or 'unknown'}] {text}".strip()
+        self._group_order_capture_lines.setdefault(chat_id, []).append(line)
+
+    def _build_group_order_capture_context(self, chat_id: str) -> str:
+        lines = self._group_order_capture_lines.get(chat_id, [])
+        if not lines:
+            return "【收單視窗原文】\n（無）"
+        return "【收單視窗原文】\n" + "\n".join(lines)
+
+    def _infer_order_menu_path(self, route: Any, chat_id: str, text: str) -> Optional[Path]:
+        menu_overview = route.project_root / "1.菜單" / "菜單總覽.md"
+        if not menu_overview.exists():
+            return None
+        entries = self._load_menu_overview_entries(menu_overview)
+        if not entries:
+            return None
+
+        capture_lines = self._group_order_capture_lines.get(chat_id, [])
+        haystack = re.sub(r"\s+", "", "\n".join(capture_lines + [text or ""]))
+        if not haystack:
+            return None
+
+        best_score = 0
+        best_path: Optional[Path] = None
+        best_shop_name = ""
+
+        for entry in entries:
+            menu_rel_path = entry.get("menu_rel_path", "")
+            if not menu_rel_path:
+                continue
+            menu_path = (menu_overview.parent / menu_rel_path).resolve()
+            if not menu_path.exists():
+                continue
+            try:
+                menu_content = menu_path.read_text(encoding="utf-8")
+            except Exception:
+                continue
+            score = 0
+            for raw_line in menu_content.splitlines():
+                line = re.sub(r"^[-•*\s]+", "", raw_line).strip()
+                if not line:
+                    continue
+                line = re.split(r"[—-]", line, 1)[0].strip()
+                if not line or len(line) > 24:
+                    continue
+                if line in haystack:
+                    score += 3
+                elif line and any(token and token in haystack for token in re.split(r"[／/、,，\s]+", line)):
+                    score += 1
+            shop_name = entry.get("shop_name", "")
+            if shop_name and shop_name in haystack:
+                score += 2
+            if score > best_score:
+                best_score = score
+                best_path = menu_path
+                best_shop_name = shop_name
+
+        if best_score >= 3 and best_path:
+            logger.info(
+                "LINE: inferred active menu for chat %s -> %s (shop=%s score=%s)",
+                chat_id,
+                best_path,
+                best_shop_name,
+                best_score,
+            )
+            return best_path
+        return None
+
+    def _load_members_map(self, route: Any) -> dict[str, str]:
+        members_map: dict[str, str] = {}
+        if not route:
+            return members_map
+        members_path = Path(route.project_root) / "4.後台設定" / "members.yaml"
+        if not members_path.exists():
+            return members_map
+        try:
+            members_data = yaml.safe_load(members_path.read_text(encoding="utf-8")) or {}
+        except Exception as exc:
+            logger.warning("LINE: failed to read members.yaml %s: %s", members_path, exc)
+            return members_map
+        for member in members_data.get("members", []):
+            if not isinstance(member, dict):
+                continue
+            line_id = str(member.get("line_id") or "").strip()
+            name = str(member.get("name") or "").strip()
+            if line_id and name:
+                members_map[line_id] = name
+        return members_map
+
+    def _load_menu_price_map(self, menu_path: Optional[Path]) -> dict[str, int]:
+        price_map: dict[str, int] = {}
+        if not menu_path or not menu_path.exists():
+            return price_map
+        try:
+            menu_text = menu_path.read_text(encoding="utf-8")
+        except Exception as exc:
+            logger.warning("LINE: failed to read menu %s: %s", menu_path, exc)
+            return price_map
+        for raw_line in menu_text.splitlines():
+            line = raw_line.strip()
+            match = re.match(r"^[-*•]\s*(?P<item>.+?)\s*[—-]\s*(?P<price>\d+)\s*$", line)
+            if not match:
+                continue
+            price_map[match.group("item").strip()] = int(match.group("price"))
+        return price_map
+
+    def _parse_group_order_line(
+        self,
+        user_id: str,
+        text: str,
+        price_lookup: dict[str, int],
+        members_map: dict[str, str],
+    ) -> tuple[str, str, list[tuple[str, int]]]:
+        normalized = re.sub(r"\s+", " ", (text or "").strip())
+        if not normalized:
+            return (members_map.get(user_id, user_id or "未提供姓名"), "", [])
+
+        tokens = [token for token in re.split(r"[+＋/／、,，\s]+", normalized) if token]
+        explicit_name: Optional[str] = None
+        body_tokens = tokens[:]
+        if len(tokens) >= 2 and tokens[0] not in price_lookup:
+            explicit_name = tokens[0]
+            body_tokens = tokens[1:]
+        resolved_name = explicit_name or members_map.get(user_id, user_id or "未提供姓名")
+
+        items: list[tuple[str, int]] = []
+        source_tokens = body_tokens if explicit_name else tokens
+        for token in source_tokens:
+            price = price_lookup.get(token)
+            if price is None:
+                continue
+            items.append((token, price))
+
+        if not items and normalized in price_lookup:
+            items = [(normalized, price_lookup[normalized])]
+
+        return resolved_name, normalized, items
+
+    async def _finalize_group_order_record(self, route: Any, chat_id: str, text: str) -> tuple[bool, str]:
+        if not route:
+            return False, "找不到 project_root，無法寫入結單紀錄。"
+
+        now = datetime.now(ZoneInfo("Asia/Taipei"))
+        date_str = now.strftime("%Y-%m-%d")
+        month_str = now.strftime("%Y-%m")
+        weekday_map = ["週一", "週二", "週三", "週四", "週五", "週六", "週日"]
+        weekday_str = weekday_map[now.weekday()]
+
+        menu_path = self._active_order_menu_paths.get(chat_id)
+        if not (menu_path and menu_path.exists()):
+            menu_path = self._infer_order_menu_path(route, chat_id, text)
+            if menu_path:
+                self._active_order_menu_paths[chat_id] = menu_path
+
+        members_map = self._load_members_map(route)
+        price_lookup = self._load_menu_price_map(menu_path)
+        shop_name = menu_path.parent.name if menu_path else "未指定店家"
+        capture_lines = list(self._group_order_capture_lines.get(chat_id, []))
+
+        parsed_rows: list[dict[str, Any]] = []
+        item_totals: dict[str, dict[str, int]] = {}
+        unpriced_rows: list[str] = []
+        total_qty = 0
+        total_amount = 0
+
+        for index, raw_line in enumerate(capture_lines, start=1):
+            raw_text = re.sub(r"^\[[^\]]+\]\s*", "", raw_line).strip()
+            if not raw_text:
+                continue
+            user_id = ""
+            match = re.match(r"^\[(?P<user_id>[^\]]+)\]\s*(?P<body>.+)$", raw_line)
+            if match:
+                user_id = match.group("user_id").strip()
+                raw_text = match.group("body").strip()
+
+            resolved_name, body_text, items = self._parse_group_order_line(user_id, raw_text, price_lookup, members_map)
+            if items:
+                body_display = " ".join(f"{item} 1 {price}" for item, price in items)
+                total_line_amount = sum(price for _, price in items)
+                total_qty += len(items)
+                total_amount += total_line_amount
+                for item_name, price in items:
+                    bucket = item_totals.setdefault(item_name, {"qty": 0, "amount": 0, "price": price})
+                    bucket["qty"] += 1
+                    bucket["amount"] += price
+                    bucket["price"] = price
+                parsed_rows.append(
+                    {
+                        "index": index,
+                        "name": resolved_name,
+                        "body": body_display,
+                        "amount": total_line_amount,
+                        "priced": True,
+                    }
+                )
+            else:
+                fallback_body = body_text or "（空白）"
+                parsed_rows.append(
+                    {
+                        "index": index,
+                        "name": resolved_name,
+                        "body": fallback_body,
+                        "amount": None,
+                        "priced": False,
+                    }
+                )
+                unpriced_rows.append(fallback_body)
+
+        month_dir = Path(route.project_root) / "2.每日點餐" / month_str
+        month_dir.mkdir(parents=True, exist_ok=True)
+        daily_md_path = month_dir / f"{date_str}.md"
+
+        lines: list[str] = []
+        lines.append(f"# {date_str} 每日點餐紀錄")
+        lines.append("")
+        lines.append(f"- 日期：{date_str}（{weekday_str}）")
+        lines.append(f"- 群組：{chat_id}")
+        lines.append(f"- 店家：{shop_name}")
+        lines.append("- 區間：點餐開始 → 結單")
+        lines.append("")
+        lines.append(f"## 收單紀錄 目前視窗（{shop_name}）")
+        lines.append("")
+        lines.append("```text")
+        lines.extend(capture_lines or ["[無收單紀錄]"])
+        lines.append("```")
+        lines.append("")
+        lines.append(f"## 點餐明細（{shop_name}）")
+        lines.append("")
+        for row in parsed_rows:
+            if row["priced"]:
+                lines.append(f"{row['index']}. {row['name']} {row['body']} 小計 {row['amount']}")
+            else:
+                lines.append(f"{row['index']}. {row['name']} {row['body']} （未提供單價，金額待補）")
+        if unpriced_rows:
+            lines.append(f"（未納入統計：{len(unpriced_rows)} 筆未能對應單價或姓名）")
+        lines.append("")
+        lines.append("---")
+        lines.append("")
+        lines.append(f"## 品項明細（{shop_name}）")
+        lines.append("")
+        lines.append("品名 數量 單價 小計")
+        for item_name, info in item_totals.items():
+            lines.append(f"{item_name} {info['qty']} {info['price']} {info['amount']}")
+        lines.append("")
+        lines.append("---")
+        lines.append("")
+        lines.append("## 總計")
+        lines.append("")
+        lines.append(f"- {shop_name}：")
+        lines.append(f"  - 總數量：{total_qty}")
+        lines.append(f"  - 已定價品項總金額：{total_amount}")
+        if unpriced_rows:
+            lines.append(f"  - 含未定價品項總金額：金額待補（{len(unpriced_rows)} 筆未能對應單價）")
+        else:
+            lines.append(f"  - 含未定價品項總金額：{total_amount}")
+        lines.append("")
+        lines.append("## 備註")
+        lines.append("")
+        lines.append("- 本日記錄由 LINE 點餐系統自動整理產生。")
+
+        daily_md_path.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
+        logger.info("LINE: wrote daily order record to %s", daily_md_path)
+
+        script_path = Path(route.project_root) / "4.後台設定" / "generate_stats_xlsx.py"
+        if not script_path.exists():
+            fallback_script = Path(route.project_root).parent / "便當備份" / "generate_stats_xlsx.py"
+            if fallback_script.exists():
+                script_path = fallback_script
+            else:
+                return False, f"找不到統計腳本：{script_path}"
+
+        try:
+            result = await asyncio.to_thread(
+                subprocess.run,
+                [sys.executable, str(script_path), month_str],
+                capture_output=True,
+                text=True,
+                timeout=180,
+                cwd=str(route.project_root),
+            )
+        except Exception as exc:
+            return False, f"執行統計腳本失敗：{exc}"
+
+        if result.returncode != 0:
+            err_text = (result.stderr or result.stdout or "").strip()
+            return False, f"統計腳本執行失敗：{err_text or 'unknown error'}"
+
+        xlsx_path = Path(route.project_root) / "3.統計資料" / f"{month_str}.xlsx"
+        if not xlsx_path.exists():
+            return False, f"統計腳本已執行，但找不到輸出檔：{xlsx_path}"
+
+        self._group_order_capture_active.discard(chat_id)
+        self._group_order_capture_lines.pop(chat_id, None)
+        self._active_order_menu_paths.pop(chat_id, None)
+        return True, f"已寫入每日紀錄：{daily_md_path}\n已更新統計 Excel：{xlsx_path}"
+
+    def _is_menu_conversion_request(self, text: str) -> bool:
+        normalized = re.sub(r"\s+", "", text or "")
+        if not normalized:
+            return False
+        return any(
+            keyword in normalized
+            for keyword in (
+                "轉成菜單",
+                "整理成可點菜單",
+                "做成菜單",
+                "變成菜單",
+                "幫我轉成菜單",
+                "點餐,要",
+                "點餐，要",
+                "點餐要",
+                "點餐,好",
+                "點餐，好",
+                "點餐好",
+                "點餐幫我整理",
+                "點餐幫我建檔",
+                "點餐幫我轉",
+            )
+        )
 
     # ------------------------------------------------------------------
     # Outbound send (text)
@@ -1292,6 +2240,16 @@ class LineAdapter(BasePlatformAdapter):
             Path("/tmp").resolve(),  # → /private/tmp on macOS
             hermes_home,
         }
+        allowed_roots.update(self._group_upload_dirs)
+        for root_value in (
+            os.getenv("LINE_UPLOAD_DIR", ""),
+            os.getenv("HERMES_READONLY_ROOT", ""),
+        ):
+            if root_value:
+                try:
+                    allowed_roots.add(Path(root_value).expanduser().resolve())
+                except Exception:
+                    pass
         resolved = path.resolve()
         if not any(_is_relative_to(resolved, r) for r in allowed_roots):
             logger.warning("LINE: refusing to serve outside allowed roots: %s", resolved)

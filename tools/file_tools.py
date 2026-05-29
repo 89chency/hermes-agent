@@ -120,7 +120,12 @@ def _resolve_path_for_task(filepath: str, task_id: str = "default") -> Path:
     """Resolve *filepath* against the task's live terminal cwd when possible."""
     p = Path(filepath).expanduser()
     if not p.is_absolute():
-        base = _get_live_tracking_cwd(task_id) or os.environ.get(
+        try:
+            from gateway.session_context import get_session_env
+            session_root = get_session_env("HERMES_SESSION_PROJECT_ROOT", "").strip()
+        except Exception:
+            session_root = ""
+        base = session_root or _get_live_tracking_cwd(task_id) or os.environ.get(
             "TERMINAL_CWD", os.getcwd()
         )
         p = Path(base) / p

@@ -36,6 +36,9 @@ split_for_line = _line.split_for_line
 build_postback_button_message = _line.build_postback_button_message
 _resolve_chat = _line._resolve_chat
 _allowed_for_source = _line._allowed_for_source
+_group_text_is_allowed = _line._group_text_is_allowed
+_csv_set = _line._csv_set
+_truthy_env = _line._truthy_env
 _is_system_bypass = _line._is_system_bypass
 RequestCache = _line.RequestCache
 State = _line.State
@@ -152,11 +155,134 @@ class TestAllowlist:
         assert not _allowed_for_source(src, allow_all=False, user_ids=set(), group_ids=set(), room_ids=set())
 
 
+class TestGroupTextGate:
+
+    def test_mention_only_false_allows_everything(self):
+        assert _group_text_is_allowed("@all 123", mention_only=False, keywords=set())
+
+    def test_bare_at_does_not_wake_bot(self):
+        assert not _group_text_is_allowed("@", mention_only=True, keywords={"@點餐ai", "點餐"})
+        assert not _group_text_is_allowed("@123", mention_only=True, keywords={"@點餐ai", "點餐"})
+        assert not _group_text_is_allowed("@點餐", mention_only=True, keywords={"@點餐ai", "點餐"})
+
+    def test_wake_phrase_must_be_at_message_start(self):
+        assert _group_text_is_allowed("@點餐 AI 在嗎", mention_only=True, keywords={"@點餐AI", "點餐"})
+        assert _group_text_is_allowed("點餐 ai 請幫我", mention_only=True, keywords={"@點餐AI", "點餐"})
+        assert not _group_text_is_allowed("在嗎", mention_only=True, keywords={"@點餐AI", "點餐"})
+        assert not _group_text_is_allowed("我想點餐", mention_only=True, keywords={"@點餐AI", "點餐"})
+
+
 # ---------------------------------------------------------------------------
 # 4. Inbound dedup
 # ---------------------------------------------------------------------------
 
-class TestDedup:
+class TestGroupOrderCaptureWindow:
+
+    def test_capture_window_buffers_plain_items(self, monkeypatch):
+        from gateway.config import PlatformConfig
+
+        monkeypatch.delenv("LINE_CHANNEL_ACCESS_TOKEN", raising=False)
+        monkeypatch.delenv("LINE_CHANNEL_SECRET", raising=False)
+        cfg = PlatformConfig(
+            enabled=True,
+            extra={
+                "channel_access_token": "tok",
+                "channel_secret": "sec",
+                "allow_all_users": True,
+            },
+        )
+        ad = LineAdapter(cfg)
+        ad._client = MagicMock()
+        ad.handle_message = AsyncMock(return_value=None)
+        ad._group_order_capture_active.add("Cgroup")
+
+        event = {
+            "webhookEventId": "evt-1",
+            "replyToken": "rt",
+            "source": {"type": "group", "groupId": "Cgroup", "userId": "U1"},
+            "message": {"type": "text", "id": "m1", "text": "炒青菜"},
+        }
+
+        asyncio.run(ad._handle_message_event(event))
+        ad.handle_message.assert_not_awaited()
+        assert ad._group_order_capture_lines["Cgroup"] == ["[U1] 炒青菜"]
+
+    def test_group_order_end_without_capture_is_blocked(self, monkeypatch):
+        from gateway.config import PlatformConfig
+
+        monkeypatch.delenv("LINE_CHANNEL_ACCESS_TOKEN", raising=False)
+        monkeypatch.delenv("LINE_CHANNEL_SECRET", raising=False)
+        cfg = PlatformConfig(
+            enabled=True,
+            extra={
+                "channel_access_token": "tok",
+                "channel_secret": "sec",
+                "allow_all_users": True,
+            },
+        )
+        ad = LineAdapter(cfg)
+        ad._client = MagicMock()
+        ad._client.reply = AsyncMock(return_value=None)
+        ad.handle_message = AsyncMock(return_value=None)
+
+        event = {
+            "webhookEventId": "evt-2",
+            "replyToken": "rt-2",
+            "source": {"type": "group", "groupId": "Cgroup", "userId": "U1"},
+            "message": {"type": "text", "id": "m2", "text": "結單"},
+        }
+
+        asyncio.run(ad._handle_message_event(event))
+        ad.handle_message.assert_not_awaited()
+        ad._client.reply.assert_awaited_once()
+
+    def test_group_order_end_injects_raw_transcript_context(self, monkeypatch):
+        from gateway.config import PlatformConfig
+
+        monkeypatch.delenv("LINE_CHANNEL_ACCESS_TOKEN", raising=False)
+        monkeypatch.delenv("LINE_CHANNEL_SECRET", raising=False)
+        cfg = PlatformConfig(
+            enabled=True,
+            extra={
+                "channel_access_token": "tok",
+                "channel_secret": "sec",
+                "allow_all_users": True,
+            },
+        )
+        ad = LineAdapter(cfg)
+        ad._client = MagicMock()
+        ad.handle_message = AsyncMock(return_value=None)
+        ad._group_order_capture_active.add("Cgroup")
+        ad._group_order_capture_lines["Cgroup"] = ["[U1] 炒青菜", "[U2] 白飯"]
+
+        event = {
+            "webhookEventId": "evt-3",
+            "replyToken": "rt-3",
+            "source": {"type": "group", "groupId": "Cgroup", "userId": "U1"},
+            "message": {"type": "text", "id": "m3", "text": "結單"},
+        }
+
+        asyncio.run(ad._handle_message_event(event))
+        ad.handle_message.assert_awaited_once()
+        assert ad.handle_message.await_args is not None
+        call_event = ad.handle_message.await_args.args[0]
+        assert "炒青菜" in (call_event.channel_context or "")
+        assert "白飯" in (call_event.channel_context or "")
+        assert "禁止創作" in (call_event.channel_prompt or "")
+        assert "Cgroup" not in ad._group_order_capture_lines
+        assert "Cgroup" not in ad._group_order_capture_active
+
+    def test_group_order_start_accepts_comma_suffix(self):
+        from gateway.config import PlatformConfig
+
+        cfg = PlatformConfig(enabled=True, extra={"allow_all_users": True})
+        ad = LineAdapter(cfg)
+
+        assert ad._is_group_order_start_text("點餐，重新開始")
+        assert ad._is_group_order_start_text("點餐，3")
+        assert ad._is_group_order_start_text("開始點餐")
+        assert not ad._is_group_order_start_text("炒青菜")
+
 
     def test_first_event_not_duplicate(self):
         d = _MessageDeduplicator()
@@ -404,7 +530,69 @@ class TestSendRouting:
 # 8. Register() metadata + plugin entry points
 # ---------------------------------------------------------------------------
 
-class TestRegister:
+class TestMenuSelectionRouting:
+
+    def test_load_and_resolve_shop_selection(self, tmp_path, monkeypatch):
+        from gateway.config import PlatformConfig
+
+        monkeypatch.delenv("LINE_CHANNEL_ACCESS_TOKEN", raising=False)
+        monkeypatch.delenv("LINE_CHANNEL_SECRET", raising=False)
+
+        shared_root = tmp_path / "便當"
+        menu_root = shared_root / "1.菜單"
+        shop_root = menu_root / "阿仁炒飯"
+        shop_root.mkdir(parents=True)
+        overview = menu_root / "菜單總覽.md"
+        overview.write_text(
+            """# 菜單總覽
+
+## 店家清單
+
+- 店名：大叔餐盒
+  - 菜單檔案：大叔餐盒/大叔餐盒菜單.md
+
+- 店名：阿仁炒飯
+  - 菜單檔案：阿仁炒飯/阿仁炒飯菜單.md
+""",
+            encoding="utf-8",
+        )
+        menu_file = shop_root / "阿仁炒飯菜單.md"
+        menu_file.write_text(
+            """# 阿仁炒飯
+
+- 蝦仁蛋炒飯-130
+- 豆腐鮮蚵湯-80
+""",
+            encoding="utf-8",
+        )
+
+        ad = LineAdapter(
+            PlatformConfig(
+                enabled=True,
+                extra={
+                    "channel_access_token": "tok",
+                    "channel_secret": "sec",
+                    "project_root": str(shared_root),
+                },
+            )
+        )
+
+        entries = ad._load_menu_overview_entries(overview)
+        assert [entry["shop_name"] for entry in entries] == ["大叔餐盒", "阿仁炒飯"]
+
+        by_alias = ad._resolve_menu_selection("點餐，阿仁", entries, allow_numeric=True)
+        assert by_alias is not None
+        assert by_alias["shop_name"] == "阿仁炒飯"
+
+        by_number = ad._resolve_menu_selection("1", entries, allow_numeric=True)
+        assert by_number is not None
+        assert by_number["shop_name"] == "大叔餐盒"
+
+        rendered = ad._render_shop_menu_reply(menu_file, "阿仁炒飯")
+        assert rendered is not None
+        assert "# 阿仁炒飯" in rendered
+        assert "蝦仁蛋炒飯-130" in rendered
+
 
     class _FakeCtx:
         def __init__(self):
@@ -478,6 +666,12 @@ class TestEnvEnablement:
         monkeypatch.setenv("LINE_CHANNEL_ACCESS_TOKEN", "tok")
         monkeypatch.setenv("LINE_CHANNEL_SECRET", "sec")
         assert _env_enablement() == {}
+
+    def test_quote_wrapped_booleans_and_csv_values_are_parsed(self, monkeypatch):
+        monkeypatch.setenv("LINE_GROUP_MENTION_ONLY", "'true'")
+        monkeypatch.setenv("LINE_GROUP_MENTION_KEYWORDS", "'點餐AI', '便當AI'")
+        assert _truthy_env("LINE_GROUP_MENTION_ONLY") is True
+        assert _csv_set(os.environ["LINE_GROUP_MENTION_KEYWORDS"]) == {"點餐AI", "便當AI"}
 
     def test_seeds_port_from_env(self, monkeypatch):
         monkeypatch.setenv("LINE_CHANNEL_ACCESS_TOKEN", "tok")
@@ -623,6 +817,56 @@ class TestAdapterInit:
         ad = LineAdapter(cfg)
         assert ad.channel_access_token == "env-tok"
         assert ad.webhook_port == 1234
+
+    def test_group_routes_can_share_one_template_module(self, tmp_path):
+        from gateway.config import PlatformConfig
+
+        shared_root = tmp_path / "shared"
+        (shared_root / "0.上傳檔案").mkdir(parents=True)
+        routing_file = tmp_path / "groups.yaml"
+        routing_file.write_text(
+            """default:
+  module: lunch_shared
+  label: 未指定群組
+
+modules:
+  lunch_shared:
+    project_root: {shared_root}
+    label: 共用便當模組
+
+groups:
+  C69086dbc62219e605f13e69a22b29e68:
+    module: lunch_shared
+    label: 總公司
+  Cd7cbafa544be57b07430c2c2c644964b:
+    module: lunch_shared
+    label: 台聚
+""".format(shared_root=shared_root.as_posix()),
+            encoding="utf-8",
+        )
+
+        cfg = PlatformConfig(
+            enabled=True,
+            extra={
+                "channel_access_token": "tok",
+                "channel_secret": "sec",
+                "project_root": str(tmp_path),
+                "group_routing_file": str(routing_file),
+            },
+        )
+        ad = LineAdapter(cfg)
+        total = ad._group_routes["C69086dbc62219e605f13e69a22b29e68"]
+        taiju = ad._group_routes["Cd7cbafa544be57b07430c2c2c644964b"]
+        assert total.project_root == shared_root.resolve()
+        assert taiju.project_root == shared_root.resolve()
+        assert total.upload_dir == (shared_root / "0.上傳檔案").resolve()
+        assert taiju.upload_dir == (shared_root / "0.上傳檔案").resolve()
+        assert total.label == "總公司"
+        assert taiju.label == "台聚"
+        assert ad._group_upload_dirs == {
+            (shared_root / "0.上傳檔案").resolve(),
+            (tmp_path / "0.上傳檔案").resolve(),
+        }
 
     def test_csv_allowlist_parsed(self, monkeypatch):
         monkeypatch.setenv("LINE_CHANNEL_ACCESS_TOKEN", "t")

@@ -261,11 +261,18 @@ def build_system_prompt_parts(agent: Any, system_message: Optional[str] = None) 
         context_parts.append(system_message)
 
     if not agent.skip_context_files:
-        # Use TERMINAL_CWD for context file discovery when set (gateway
-        # mode).  The gateway process runs from the hermes-agent install
-        # dir, so os.getcwd() would pick up the repo's AGENTS.md and
-        # other dev files — inflating token usage by ~10k for no benefit.
-        _context_cwd = os.getenv("TERMINAL_CWD") or None
+        # Prefer the session-scoped project root when the gateway provides it,
+        # so each LINE group can load its own AGENTS.md / agents.md rules.
+        # Fall back to TERMINAL_CWD for CLI / cron / legacy gateway paths.
+        try:
+            from gateway.session_context import get_session_env
+            _context_cwd = (
+                get_session_env("HERMES_SESSION_PROJECT_ROOT")
+                or os.getenv("TERMINAL_CWD")
+                or None
+            )
+        except Exception:
+            _context_cwd = os.getenv("TERMINAL_CWD") or None
         context_files_prompt = _r.build_context_files_prompt(
             cwd=_context_cwd, skip_soul=_soul_loaded)
         if context_files_prompt:

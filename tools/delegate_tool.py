@@ -649,8 +649,13 @@ def _resolve_workspace_hint(parent_agent) -> Optional[str]:
     teaching subagents a fake container path while still helping them avoid
     guessing `/workspace/...` for local repo tasks.
     """
+    try:
+        from gateway.session_context import get_session_env
+        session_root = get_session_env("HERMES_SESSION_PROJECT_ROOT", "")
+    except Exception:
+        session_root = ""
     candidates = [
-        os.getenv("TERMINAL_CWD"),
+        session_root or os.getenv("TERMINAL_CWD"),
         getattr(
             getattr(parent_agent, "_subdirectory_hints", None), "working_dir", None
         ),

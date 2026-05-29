@@ -555,14 +555,30 @@ class TestBuildContextFilesPrompt:
         assert "ESLint" in result
 
     def test_agents_md_top_level_only(self, tmp_path):
-        """AGENTS.md is loaded from cwd only — subdirectory copies are ignored."""
-        (tmp_path / "AGENTS.md").write_text("Top level instructions.")
-        sub = tmp_path / "src"
+        """AGENTS.md is loaded from the cwd and its immediate parent only."""
+        (tmp_path / "AGENTS.md").write_text("Shared instructions.")
+        sub = tmp_path / "project"
         sub.mkdir()
-        (sub / "AGENTS.md").write_text("Src-specific instructions.")
-        result = build_context_files_prompt(cwd=str(tmp_path))
-        assert "Top level" in result
-        assert "Src-specific" not in result
+        (sub / "AGENTS.md").write_text("Project-specific instructions.")
+        result = build_context_files_prompt(cwd=str(sub))
+        assert "Shared instructions." in result
+        assert "Project-specific instructions." in result
+        assert "共用規則" in result
+        assert "工地專屬規則" in result
+
+    def test_agents_md_project_overrides_parent(self, tmp_path):
+        parent = tmp_path / "parent"
+        parent.mkdir()
+        (parent / "AGENTS.md").write_text("Use Oracle DB.")
+        project = parent / "site-a"
+        project.mkdir()
+        (project / "AGENTS.md").write_text("Use Postgres.")
+
+        result = build_context_files_prompt(cwd=str(project))
+        assert "Use Oracle DB." in result
+        assert "Use Postgres." in result
+        assert "共用規則（project_root 上層）" in result
+        assert "工地專屬規則（project_root）" in result
 
     # --- .hermes.md / HERMES.md discovery ---
 

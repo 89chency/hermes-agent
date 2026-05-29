@@ -188,6 +188,23 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
     # returns empty output (e.g. chatgpt.com backend-api sends
     # response.incomplete instead of response.completed).
     agent._codex_streamed_text_parts: list = []
+
+    def _recover_final_response(collected_output_items: list):
+        if collected_output_items:
+            return SimpleNamespace(output=list(collected_output_items), usage=None)
+        if agent._codex_streamed_text_parts and not has_tool_calls:
+            assembled = "".join(agent._codex_streamed_text_parts)
+            return SimpleNamespace(
+                output=[SimpleNamespace(
+                    type="message",
+                    role="assistant",
+                    status="completed",
+                    content=[SimpleNamespace(type="output_text", text=assembled)],
+                )],
+                usage=None,
+            )
+        return None
+
     for attempt in range(max_stream_retries + 1):
         if agent._interrupt_requested:
             raise InterruptedError("Agent interrupted before Codex stream retry")
@@ -246,7 +263,23 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
                             sum(len(p) for p in agent._codex_streamed_text_parts),
                             agent._client_log_context(),
                         )
-                final_response = stream.get_final_response()
+                try:
+                    final_response = stream.get_final_response()
+                except TypeError as exc:
+                    if "'NoneType' object is not iterable" not in str(exc):
+                        raise
+                    recovered = _recover_final_response(collected_output_items)
+                    if recovered is None:
+                        raise
+                    logger.warning(
+                        "Codex stream: recovered final response after SDK "
+                        "failed parsing response.output=None (%d streamed chars, "
+                        "%d output items). %s",
+                        sum(len(p) for p in agent._codex_streamed_text_parts),
+                        len(collected_output_items),
+                        agent._client_log_context(),
+                    )
+                    return recovered
                 # PATCH: ChatGPT Codex backend streams valid output items
                 # but get_final_response() can return an empty output list.
                 # Backfill from collected items or synthesize from deltas.
@@ -334,6 +367,31 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
                     err_text,
                 )
                 return agent._run_codex_create_stream_fallback(api_kwargs, client=active_client)
+            raise
+        except TypeError as exc:
+            if "'NoneType' object is not iterable" not in str(exc):
+                raise
+            recovered = _recover_final_response(collected_output_items)
+            if recovered is not None:
+                logger.warning(
+                    "Codex stream: recovered after SDK TypeError while "
+                    "iterating response.output=None (%d streamed chars, "
+                    "%d output items). %s",
+                    sum(len(p) for p in agent._codex_streamed_text_parts),
+                    len(collected_output_items),
+                    agent._client_log_context(),
+                )
+                return recovered
+            if attempt < max_stream_retries:
+                logger.debug(
+                    "Codex stream SDK TypeError before recoverable output "
+                    "(attempt %s/%s); retrying. %s error=%s",
+                    attempt + 1,
+                    max_stream_retries + 1,
+                    agent._client_log_context(),
+                    exc,
+                )
+                continue
             raise
 
 

@@ -1348,20 +1348,51 @@ def _load_hermes_md(cwd_path: Path) -> str:
         return ""
 
 
-def _load_agents_md(cwd_path: Path) -> str:
-    """AGENTS.md — top-level only (no recursive walk)."""
+def _load_agents_section(dir_path: Path, section_title: str) -> str:
+    """Load AGENTS.md / agents.md from one directory only."""
     for name in ["AGENTS.md", "agents.md"]:
-        candidate = cwd_path / name
+        candidate = dir_path / name
         if candidate.exists():
             try:
                 content = candidate.read_text(encoding="utf-8").strip()
                 if content:
                     content = _scan_context_content(content, name)
-                    result = f"## {name}\n\n{content}"
+                    result = f"### {section_title} ({name})\n\n{content}"
                     return _truncate_content(result, "AGENTS.md")
             except Exception as e:
                 logger.debug("Could not read %s: %s", candidate, e)
     return ""
+
+
+def _load_agents_md(cwd_path: Path) -> str:
+    """Load one level of shared + project-specific AGENTS.md rules.
+
+    Order of precedence:
+      1. parent directory AGENTS.md / agents.md (shared rules)
+      2. cwd_path AGENTS.md / agents.md (project-specific rules; overrides shared)
+    """
+    sections = []
+
+    parent_path = cwd_path.parent
+    if parent_path != cwd_path:
+        shared = _load_agents_section(parent_path, "共用規則（project_root 上層）")
+        if shared:
+            sections.append(shared)
+
+    project = _load_agents_section(cwd_path, "工地專屬規則（project_root）")
+    if project:
+        sections.append(project)
+
+    if not sections:
+        return ""
+
+    return _truncate_content(
+        "## AGENTS.md\n\n"
+        "規則載入順序：先讀 project_root 上層的 AGENTS.md 作為共用規則，"
+        "再讀 project_root/AGENTS.md 作為工地專屬規則；若兩者衝突，以工地專屬規則為準。\n\n"
+        + "\n\n".join(sections),
+        "AGENTS.md",
+    )
 
 
 def _load_claude_md(cwd_path: Path) -> str:
